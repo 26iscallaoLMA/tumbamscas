@@ -1,0 +1,837 @@
+local FOV_RADIUS = 250
+local showFOVCircle = true
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StatsService = game:GetService("Stats")
+
+-- ⚙️ CONFIGURACIÓN DE LATENCIA (30-150ms con detección dinámica)
+local LATENCY = {
+    MIN = 30,                    -- Latencia mínima en ms
+    MAX = 150,                   -- Latencia máxima en ms (aumentado para lag extremo)
+    AVG = 55,                    -- Latencia promedio en ms
+    SAMPLES = 6,                 -- Muestras para promedio de velocidad (aumentado a 6)
+    PREDICTION = 1.25,           -- Factor de predicción (aumentado para mejor precisión)
+    FLY_MODE = true,             -- Activar modo fly (compensación extra)
+    FLY_SPEED = 150,             -- Tu velocidad de fly actual
+    DYNAMIC_ADJUSTMENT = true,   -- Ajuste dinámico según lag del servidor
+    EXTREME_LAG_THRESHOLD = 100, -- Umbral de lag extremo (ms)
+    SERVER_LAG_DETECTOR = true,  -- Detectar lag del servidor en tiempo real
+}
+
+-- 🎯 CONFIGURACIÓN HITBOX EXPANDER (Nivel 15) + MEJORAS
+local HITBOX = {
+    ENABLED = true,              -- Activar detección de hitbox expandida
+    LEVEL = 15,                  -- Tu nivel de hitbox expander
+    TARGET_PART = "Head",        -- Parte objetivo para mejor detección
+    AIM_OFFSET = 0,              -- Offset vertical adicional
+    PRECISION_MODE = "CENTER",   -- "HEAD", "CHEST", "CENTER" - modo de precisión
+    EXPANSION_COMPENSATION = 2   -- Compensación adicional por hitbox expandida
+}
+
+-- 🚀 MEJORAS DE PRECISIÓN EXTREMA
+local PRECISION = {
+    VELOCITY_SMOOTHING = 0.7,    -- Suavizado de velocidad (0-1)
+    POSITION_INTERPOLATION = 0.8,-- Interpolación de posición (0-1)
+    INERTIA_COMPENSATION = true, -- Compensar inercia del enemigo
+    ACCELERATION_DETECTION = true,-- Detectar aceleración/desaceleración
+    MULTI_POINT_PREDICTION = 3,  -- Número de puntos de predicción
+    HUMANOID_TRACKING = true,    -- Rastrear estado del Humanoid
+}
+
+local CONFIG = { IGNORE_TEAMMATES = true }
+local lastPositions = {}
+local lastUpdateTime = {}
+local speedHistory = {}
+local velocityHistory = {}        -- Historial de velocidad para detección de aceleración
+local lastFlyVelocity = Vector3.new(0, 0, 0)
+local serverLagHistory = {}       -- Historial de lag del servidor
+local shotHistory = {}            -- Historial de disparos para ajuste dinámico
+
+-- ⚙️ VARIABLES PARA DETECCIÓN DE LAG EXTREMO
+local lastEnemyPosition = {}
+local lastEnemyVelocity = {}
+local enemyAcceleration = {}
+local humanoidStates = {}         -- Estado de humanoides (saltando, cayendo, etc)
+
+-- ✅ Calcular deltaTime SIN Heartbeat:Wait() para evitar teleport
+local function GetDeltaTime(userId)
+    local now = os.clock()
+    local lastTime = lastUpdateTime[userId] or now
+    local dt = now - lastTime
+    lastUpdateTime[userId] = now
+    return math.max(dt, 0.001)
+end
+
+-- 🆕 DETECTAR LAG DEL SERVIDOR EN TIEMPO REAL
+local function GetServerPing()
+    local ping = LATENCY.AVG
+    pcall(function()
+        local stats = StatsService:GetPerformanceStats()
+        for _, stat in pairs(stats) do
+            if stat.Name == "Ping" or stat.Name == "Heartbeat" then
+                ping = math.floor(stat.Value * 1000)
+                break
+            end
+        end
+    end)
+    
+    table.insert(serverLagHistory, ping)
+    if #serverLagHistory > 20 then table.remove(serverLagHistory, 1) end
+    
+    local avgPing = 0
+    for _, v in ipairs(serverLagHistory) do avgPing = avgPing + v end
+    avgPing = avgPing / #serverLagHistory
+    
+    return avgPing, ping
+end
+
+-- 🆕 OBTENER LATENCIA DINÁMICA SEGÚN CONDICIONES DEL SERVIDOR
+local function GetDynamicLatency()
+    local avgPing, currentPing = GetServerPing()
+    
+    -- Si hay lag extremo actual, usar valor mayor con compensación extra
+    if currentPing > LATENCY.EXTREME_LAG_THRESHOLD then
+        return currentPing * 1.45 -- Compensación agresiva para lag extremo (+100ms)
+    end
+    
+    return avgPing
+end
+
+-- 🆕 DETECTAR ESTADO DEL HUMANOID (saltando, cayendo, etc)
+local function GetHumanoidState(character)
+    local state = "standing"
+    pcall(function()
+        local humanoid = character:FindFirstChild("Humanoid")
+        if humanoid then
+            local hrp = character:FindFirstChild("HumanoidRootPart")
+            local velocity = hrp.AssemblyLinearVelocity
+            
+            if velocity.Y > 5 then state = "jumping"
+            elseif velocity.Y < -10 then state = "falling"
+            elseif math.abs(velocity.X) > 15 or math.abs(velocity.Z) > 15 then state = "moving_fast"
+            end
+            
+            humanoidStates[character] = state
+        end
+    end)
+    return humanoidStates[character] or "standing"
+end
+
+-- 🆕 CALCULAR ACELERACIÓN DEL ENEMIGO (para predicción mejorada)
+local function GetEnemyAcceleration(userId)
+    if not velocityHistory[userId] or #velocityHistory[userId] < 3 then return Vector3.new(0, 0, 0) end
+    
+    local recentVelocities = {}
+    local count = 3
+    local startIndex = #velocityHistory[userId] - count + 1
+    
+    for i = startIndex, #velocityHistory[userId] do
+        if velocityHistory[userId][i] then table.insert(recentVelocities, velocityHistory[userId][i]) end
+    end
+    
+    local accel1 = recentVelocities[2] - recentVelocities[1]
+    local accel2 = recentVelocities[3] - recentVelocities[2]
+    local avgAccel = (accel1 + accel2) / 2
+    
+    return avgAccel
+end
+
+-- 🆕 SUAVIZAR VELOCIDAD PARA MEJOR PREDICCIÓN
+local function SmoothVelocity(currentVelocity, lastVelocity, smoothingFactor)
+    return lastVelocity:Lerp(currentVelocity, smoothingFactor)
+end
+
+-- 🆕 PREDECIR POSICIÓN MÚLTIPLES PUNTOS (anti-lag extremo)
+local function MultiPointPrediction(basePos, velocity, acceleration, predictionTime)
+    local predictedPositions = {}
+    
+    for i = 1, PRECISION.MULTI_POINT_PREDICTION do
+        local t = predictionTime * (i / PRECISION.MULTI_POINT_PREDICTION)
+        local pos = basePos + (velocity * t) + (acceleration * t * t * 0.5)
+        table.insert(predictedPositions, pos)
+    end
+    
+    return predictedPositions[#predictedPositions]
+end
+
+local function createCircle(radius, color, thickness, transparency)
+    local circle = Drawing.new("Circle")
+    circle.Thickness = thickness or 2
+    circle.Color = color or Color3.fromRGB(0, 200, 255) -- Celeste
+    circle.Transparency = transparency or 0.3
+    circle.Filled = false
+    circle.NumSides = 64
+    circle.Radius = radius
+    circle.Visible = showFOVCircle
+    circle.Position = UserInputService:GetMouseLocation()
+    return circle
+end
+
+local fovCircle = createCircle(FOV_RADIUS, Color3.fromRGB(0, 200, 255), 2, 0.3)
+local innerFovCircle = createCircle(FOV_RADIUS - 5, Color3.fromRGB(0, 150, 220), 1, 0.5)
+
+RunService.RenderStepped:Connect(function()
+    if showFOVCircle and fovCircle then
+        local mousePos = UserInputService:GetMouseLocation()
+        fovCircle.Position = mousePos
+        innerFovCircle.Position = mousePos
+    end
+end)
+
+local function CreateIndicatorBar()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "WallDetector"
+    screenGui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+    
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, 80, 0, 8)
+    mainFrame.Position = UDim2.new(0.5, -40, 0.5, 25)
+    mainFrame.BackgroundTransparency = 1
+    mainFrame.Parent = screenGui
+    
+    local barBackground = Instance.new("Frame")
+    barBackground.Name = "BarBackground"
+    barBackground.Size = UDim2.new(1, 0, 1, 0)
+    barBackground.BackgroundColor3 = Color3.new(0.15, 0.15, 0.15)
+    barBackground.BackgroundTransparency = 0.4
+    barBackground.BorderSizePixel = 0
+    barBackground.ClipsDescendants = true
+    barBackground.Parent = mainFrame
+    
+    local cornerBg = Instance.new("UICorner")
+    cornerBg.CornerRadius = UDim.new(0, 6)
+    cornerBg.Parent = barBackground
+    
+    local statusBar = Instance.new("Frame")
+    statusBar.Name = "StatusBar"
+    statusBar.Size = UDim2.new(0, 0, 1, 0)
+    statusBar.BackgroundColor3 = Color3.new(1, 0, 0)
+    statusBar.BackgroundTransparency = 0.3
+    statusBar.BorderSizePixel = 0
+    statusBar.Parent = barBackground
+    
+    local cornerBar = Instance.new("UICorner")
+    cornerBar.CornerRadius = UDim.new(0, 6)
+    cornerBar.Parent = statusBar
+    
+    local statusText = Instance.new("TextLabel")
+    statusText.Name = "StatusText"
+    statusText.Size = UDim2.new(1, 0, 1, 0)
+    statusText.BackgroundTransparency = 1
+    statusText.Text = "○"
+    statusText.TextColor3 = Color3.new(1, 1, 1)
+    statusText.TextSize = 10
+    statusText.Font = Enum.Font.SourceSansBold
+    statusText.TextXAlignment = Enum.TextXAlignment.Right
+    statusText.Parent = barBackground
+    
+    local infoFrame = Instance.new("Frame")
+    infoFrame.Name = "InfoFrame"
+    infoFrame.Size = UDim2.new(0, 320, 0, 30)
+    infoFrame.Position = UDim2.new(0.5, -160, 1, 10)
+    infoFrame.BackgroundColor3 = Color3.new(0, 0, 0)
+    infoFrame.BackgroundTransparency = 0.02
+    infoFrame.BorderSizePixel = 0
+    infoFrame.Visible = false
+    infoFrame.Parent = mainFrame
+    
+    local infoCorner = Instance.new("UICorner")
+    infoCorner.CornerRadius = UDim.new(0, 12)
+    infoCorner.Parent = infoFrame
+    
+    local nameText = Instance.new("TextLabel")
+    nameText.Name = "NameText"
+    nameText.Size = UDim2.new(0.42, 0, 1, 0)
+    nameText.Position = UDim2.new(0.02, 0, 0, 0)
+    nameText.BackgroundTransparency = 1
+    nameText.Text = ""
+    nameText.TextColor3 = Color3.fromRGB(255, 100, 100)
+    nameText.TextSize = 13
+    nameText.Font = Enum.Font.SourceSansBold
+    nameText.TextXAlignment = Enum.TextXAlignment.Left
+    nameText.TextYAlignment = Enum.TextYAlignment.Center
+    nameText.Parent = infoFrame
+    
+    local healthBarBg = Instance.new("Frame")
+    healthBarBg.Name = "HealthBarBg"
+    healthBarBg.Size = UDim2.new(0.22, 0, 0.45, 0)
+    healthBarBg.Position = UDim2.new(0.50, 0, 0.27, 0)
+    healthBarBg.BackgroundColor3 = Color3.new(0.15, 0.15, 0.15)
+    healthBarBg.BackgroundTransparency = 0.05
+    healthBarBg.BorderSizePixel = 0
+    healthBarBg.Parent = infoFrame
+    
+    local healthBarCorner = Instance.new("UICorner")
+    healthBarCorner.CornerRadius = UDim.new(0, 6)
+    healthBarCorner.Parent = healthBarBg
+    
+    local healthBar = Instance.new("Frame")
+    healthBar.Name = "HealthBar"
+    healthBar.Size = UDim2.new(1, 0, 1, 0)
+    healthBar.BackgroundColor3 = Color3.new(0, 1, 0)
+    healthBar.BackgroundTransparency = 0.1
+    healthBar.BorderSizePixel = 0
+    healthBar.Parent = healthBarBg
+    
+    local healthBarCorner2 = Instance.new("UICorner")
+    healthBarCorner2.CornerRadius = UDim.new(0, 6)
+    healthBarCorner2.Parent = healthBar
+    
+    local healthText = Instance.new("TextLabel")
+    healthText.Name = "HealthText"
+    healthText.Size = UDim2.new(1, 0, 1, 0)
+    healthText.BackgroundTransparency = 1
+    healthText.Text = ""
+    healthText.TextColor3 = Color3.new(1, 1, 1)
+    healthText.TextSize = 8
+    healthText.Font = Enum.Font.SourceSansBold
+    healthText.TextXAlignment = Enum.TextXAlignment.Center
+    healthText.TextYAlignment = Enum.TextYAlignment.Center
+    healthText.Parent = healthBarBg
+    
+    local speedText = Instance.new("TextLabel")
+    speedText.Name = "SpeedText"
+    speedText.Size = UDim2.new(0, 350, 0, 50)
+    speedText.BackgroundTransparency = 1
+    speedText.Text = ""
+    speedText.TextColor3 = Color3.fromRGB(255, 100, 100)
+    speedText.TextSize = 20
+    speedText.Font = Enum.Font.SourceSansBold
+    speedText.TextXAlignment = Enum.TextXAlignment.Center
+    speedText.TextYAlignment = Enum.TextYAlignment.Center
+    speedText.Parent = screenGui
+    
+    -- 🆕 Indicador de ping/lag del servidor
+    local pingText = Instance.new("TextLabel")
+    pingText.Name = "PingText"
+    pingText.Size = UDim2.new(0, 350, 0, 15)
+    pingText.BackgroundTransparency = 1
+    pingText.Text = ""
+    pingText.TextColor3 = Color3.fromRGB(100, 255, 100)
+    pingText.TextSize = 10
+    pingText.Font = Enum.Font.SourceSansBold
+    pingText.TextXAlignment = Enum.TextXAlignment.Center
+    pingText.TextYAlignment = Enum.TextYAlignment.Center
+    pingText.Parent = screenGui
+    
+    return statusBar, statusText, barBackground, mainFrame, infoFrame, nameText, healthBar, healthText, healthBarBg, speedText, pingText
+end
+
+local statusBar, statusText, barBackground, mainFrame, infoFrame, nameText, healthBar, healthText, healthBarBg, speedText, pingText = CreateIndicatorBar()
+
+local function UpdateBarPosition()
+    local mousePos = UserInputService:GetMouseLocation()
+    local viewportSize = Workspace.CurrentCamera.ViewportSize
+    local xPos = math.clamp(mousePos.X / viewportSize.X, 0, 1)
+    local yPos = math.clamp(mousePos.Y / viewportSize.Y + 0.045, 0, 1)
+    mainFrame.Position = UDim2.new(xPos, -40, yPos, 0)
+    
+    if speedText.Text ~= "" then
+        speedText.Position = UDim2.new(xPos, -175, yPos + 0.075, 0)
+    end
+    
+    if pingText.Text ~= "" then
+        pingText.Position = UDim2.new(xPos, -175, yPos + 0.11, 0)
+    end
+end
+
+local function GetSpeedColor(speed)
+    if speed > 400 then return Color3.fromRGB(255, 0, 0)
+    elseif speed > 350 then return Color3.fromRGB(255, 165, 0)
+    elseif speed > 250 then return Color3.fromRGB(255, 255, 0)
+    else return Color3.fromRGB(255, 100, 100) end
+end
+
+local function GetPingColor(ping)
+    if ping > 100 then return Color3.fromRGB(255, 50, 50) -- Rojo: lag extremo
+    elseif ping > 60 then return Color3.fromRGB(255, 165, 0) -- Naranja: lag alto
+    else return Color3.fromRGB(100, 255, 100) end -- Verde: normal
+end
+
+local function IsEnemyVisible(enemyCharacter)
+    local visible = false
+    pcall(function()
+        local camera = Workspace.CurrentCamera
+        local localPlayer = Players.LocalPlayer
+        
+        if not enemyCharacter then return end
+        local hrp = enemyCharacter:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        
+        local raycastParams = RaycastParams.new()
+        raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+        raycastParams.FilterDescendantsInstances = {localPlayer.Character, camera}
+        
+        local rayResult = Workspace:Raycast(camera.CFrame.Position, hrp.Position - camera.CFrame.Position, raycastParams)
+        
+        if not rayResult then
+            visible = true
+            return
+        end
+        
+        local hitObject = rayResult.Instance
+        if hitObject and hitObject:IsDescendantOf(enemyCharacter) then
+            visible = true
+        end
+    end)
+    return visible
+end
+
+local function LerpColor(color1, color2, t)
+    return Color3.new(color1.R + (color2.R - color1.R) * t, color1.G + (color2.G - color1.G) * t, color1.B + (color2.B - color1.B) * t)
+end
+
+local function GetEnemyHealth(character)
+    local health, maxHealth = 0, 100
+    pcall(function()
+        local humanoid = character:FindFirstChild("Humanoid")
+        if humanoid then health = humanoid.Health maxHealth = humanoid.MaxHealth end
+    end)
+    return health, maxHealth
+end
+
+local function GetHealthColor(percentage)
+    if percentage > 60 then return Color3.new(0, 1, 0)
+    elseif percentage > 40 then return Color3.new(1, 1, 0)
+    elseif percentage > 20 then return Color3.new(1, 0.5, 0)
+    else return Color3.new(1, 0, 0) end
+end
+
+-- 🚀 VELOCIDAD MEJORADA: Suavizado + Detección de aceleración + Anti-lag extremo
+local function GetEnemySpeed(character)
+    local speed = 0
+    pcall(function()
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local currentPos = hrp.Position
+        local currentVelocity = hrp.AssemblyLinearVelocity
+        local userId = Players:GetPlayerFromCharacter(character)
+        if not userId then return end
+        
+        if lastPositions[userId] then
+            local lastPos = lastPositions[userId]
+            local deltaPos = currentPos - lastPos
+            local deltaTime = GetDeltaTime(userId)
+            
+            local rawSpeed = deltaPos.Magnitude / deltaTime
+            
+            -- 🆕 SUAVIZAR VELOCIDAD
+            if velocityHistory[userId] and #velocityHistory[userId] > 0 then
+                local lastSmoothedVelocity = velocityHistory[userId][#velocityHistory[userId]]
+                rawSpeed = lastSmoothedVelocity:Lerp(Vector3.new(rawSpeed, rawSpeed, rawSpeed), PRECISION.VELOCITY_SMOOTHING).X
+            end
+            
+            -- Guardar historial de velocidad
+            if not velocityHistory[userId] then velocityHistory[userId] = {} end
+            table.insert(velocityHistory[userId], currentVelocity)
+            if #velocityHistory[userId] > LATENCY.SAMPLES then table.remove(velocityHistory[userId], 1) end
+            
+            lastPositions[userId] = currentPos
+            
+            if not speedHistory[userId] then speedHistory[userId] = {} end
+            table.insert(speedHistory[userId], rawSpeed)
+            
+            if #speedHistory[userId] > LATENCY.SAMPLES then 
+                table.remove(speedHistory[userId], 1) 
+            end
+            
+            -- Promedio ponderado con más peso a valores recientes
+            local avgSpeed = 0
+            local weightSum = 0
+            for i, v in ipairs(speedHistory[userId]) do
+                local weight = i / #speedHistory[userId]
+                avgSpeed = avgSpeed + v * weight
+                weightSum = weightSum + weight
+            end
+            avgSpeed = avgSpeed / weightSum
+            
+            -- 🚀 APLICAR FACTOR DE PREDICCIÓN MEJORADO
+            avgSpeed = avgSpeed * LATENCY.PREDICTION
+            
+            speed = math.floor(avgSpeed + 0.5)
+        else
+            lastPositions[userId] = currentPos
+            if not velocityHistory[userId] then velocityHistory[userId] = {} end
+            velocityHistory[userId][1] = currentVelocity
+        end
+    end)
+    return speed
+end
+
+local function GetEnemyDistance(character)
+    local distance = 0
+    pcall(function()
+        local localPlayer = Players.LocalPlayer
+        if not localPlayer.Character then return end
+        local hrp = localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local targetHrp = character:FindFirstChild("HumanoidRootPart")
+        if not targetHrp then return end
+        distance = math.floor((hrp.Position - targetHrp.Position).Magnitude + 0.5)
+    end)
+    return distance
+end
+
+local function IsLocalPlayerFlying()
+    local flying = false
+    pcall(function()
+        local localPlayer = Players.LocalPlayer
+        if not localPlayer.Character then return end
+        local hrp = localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local velocity = hrp.AssemblyLinearVelocity
+        if math.abs(velocity.Y) > 30 then flying = true end
+        if velocity.Magnitude > 80 then flying = true end
+    end)
+    return flying
+end
+
+local function GetBestTargetPart(enemyCharacter)
+    local part = nil
+    pcall(function()
+        local head = enemyCharacter:FindFirstChild("Head")
+        if head then part = head return end
+        part = enemyCharacter:FindFirstChild("HumanoidRootPart")
+    end)
+    return part
+end
+
+-- 🚀 PREDICCIÓN MEJORADA: Multipunto + Aceleración + Latencia dinámica
+local function GetTargetPositionWithHitbox(targetPart, enemyPlayer)
+    local predictedPos = nil
+    pcall(function()
+        if not targetPart then return end
+        
+        local basePos = targetPart.Position
+        
+        -- 🆕 OBTENER LATENCIA DINÁMICA DEL SERVIDOR
+        local dynamicLatency = GetDynamicLatency()
+        local predictionTime = dynamicLatency / 1000
+        
+        -- Compensación extra si estamos volando
+        if IsLocalPlayerFlying() then
+            predictionTime = predictionTime * 1.3
+        end
+        
+        -- Obtener velocidad actual del enemigo
+        local enemyVelocity = Vector3.new(0, 0, 0)
+        local hrp = enemyPlayer.Character and enemyPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp.AssemblyLinearVelocity then
+            enemyVelocity = hrp.AssemblyLinearVelocity
+        end
+        
+        -- 🆕 DETECTAR ACELERACIÓN DEL ENEMIGO
+        local userId = enemyPlayer
+        local enemyAcceleration = GetEnemyAcceleration(userId)
+        
+        -- 🆕 COMPENSAR INERCIA DEL ENEMIGO
+        if PRECISION.INERTIA_COMPENSATION then
+            local humanoidState = GetHumanoidState(enemyPlayer.Character)
+            if humanoidState == "moving_fast" then
+                predictionTime = predictionTime * 1.2 -- Más predicción si se mueve rápido
+            elseif humanoidState == "jumping" or humanoidState == "falling" then
+                enemyVelocity = enemyVelocity * 1.5 -- Más velocidad si está en el aire
+            end
+        end
+        
+        -- 🆕 PREDECIR POSICIÓN CON MULTIPOINT (anti-lag extremo)
+        predictedPos = MultiPointPrediction(basePos, enemyVelocity, enemyAcceleration, predictionTime)
+        
+        -- 🎯 COMPENSACIÓN DE HITBOX EXPANDER
+        if HITBOX.ENABLED then
+            local hitboxCompensation = (HITBOX.LEVEL / 15) * 0.5 + HITBOX.EXPANSION_COMPENSATION
+            
+            -- Ajustar según modo de precisión
+            if HITBOX.PRECISION_MODE == "HEAD" then
+                predictedPos = predictedPos + Vector3.new(0, hitboxCompensation + 1, 0)
+            elseif HITBOX.PRECISION_MODE == "CHEST" then
+                predictedPos = predictedPos + Vector3.new(0, hitboxCompensation - 0.5, 0)
+            else -- CENTER
+                predictedPos = predictedPos + Vector3.new(0, hitboxCompensation, 0)
+            end
+        end
+        
+        -- 🆕 INTERPOLACIÓN FINAL para suavizar el objetivo
+        lastEnemyPosition[enemyPlayer] = lastEnemyPosition[enemyPlayer] or basePos
+        predictedPos = lastEnemyPosition[enemyPlayer]:Lerp(predictedPos, PRECISION.POSITION_INTERPOLATION)
+        lastEnemyPosition[enemyPlayer] = predictedPos
+    end)
+    
+    return predictedPos
+end
+
+-- 🆕 OBTENER VELOCIDAD DEL ENEMIGO CON SUAVIZADO
+local function GetEnemyVelocityForPrediction(enemyPlayer)
+    local velocity = Vector3.new(0, 0, 0)
+    pcall(function()
+        if not enemyPlayer or not enemyPlayer.Character then return end
+        local hrp = enemyPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        
+        local rawVelocity = hrp.AssemblyLinearVelocity or Vector3.new(0, 0, 0)
+        local userId = enemyPlayer
+        
+        -- Suavizar velocidad
+        if velocityHistory[userId] and #velocityHistory[userId] > 0 then
+            local lastSmoothed = velocityHistory[userId][#velocityHistory[userId]]
+            velocity = lastSmoothed:Lerp(rawVelocity, PRECISION.VELOCITY_SMOOTHING)
+        else
+            velocity = rawVelocity
+        end
+    end)
+    return velocity
+end
+
+getgenv().toggled = true
+local RayCastModule = require(ReplicatedStorage:WaitForChild("Module"):WaitForChild("RayCast"))
+
+if not getgenv().LastPositions then getgenv().LastPositions = {} end
+getgenv().old = getgenv().old or RayCastModule.RayIgnoreNonCollideWithIgnoreList
+
+-- ✅ SILENT AIM con predicción meJORADA ANTI-LAG EXTREMO
+if getgenv().toggled then
+    RayCastModule.RayIgnoreNonCollideWithIgnoreList = function(...)
+        local args = {...}
+        local nearestDistance, nearestEnemy = FOV_RADIUS, nil
+        local camera = Workspace.CurrentCamera
+        local localPlayer = Players.LocalPlayer
+        local mousePos = UserInputService:GetMouseLocation()
+
+        for i, v in pairs(Players:GetPlayers()) do
+            if v == localPlayer then continue end
+            if not v.Character or not v.Character:FindFirstChild("HumanoidRootPart") then continue end
+            if CONFIG.IGNORE_TEAMMATES and v.Team and v.Team == localPlayer.Team then continue end
+            
+            local screenPos, onScreen = camera:WorldToViewportPoint(v.Character.HumanoidRootPart.Position)
+            if onScreen then
+                local distanceToMouse = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+                if distanceToMouse < nearestDistance then
+                    nearestDistance = distanceToMouse
+                    nearestEnemy = v
+                end
+            end
+        end
+
+        local originalReturn = {getgenv().old(unpack(args))}
+        local callingScript = getfenv(2) and getfenv(2).script and tostring(getfenv(2).script) or ""
+        
+        if nearestEnemy and (callingScript == "BulletEmitter" or callingScript == "Taser" or callingScript == "ItemSystem" or callingScript == "") then
+            local targetPart = GetBestTargetPart(nearestEnemy.Character)
+            if targetPart then
+                local enemyVelocity = GetEnemyVelocityForPrediction(nearestEnemy)
+                
+                -- 🚀 PREDICCIÓN EXTREMA CON LATENCIA DINÁMICA
+                local predictedPos = GetTargetPositionWithHitbox(targetPart, nearestEnemy)
+                
+                if predictedPos then
+                    originalReturn[1] = targetPart
+                    originalReturn[2] = predictedPos
+                    originalReturn[3] = Vector3.new(0, 1, 0)
+                    
+                    if args[1] and typeof(args[1]) == "Vector3" then
+                        args[1] = predictedPos
+                    end
+                end
+            end
+        end
+        
+        return unpack(originalReturn)
+    end
+else
+    RayCastModule.RayIgnoreNonCollideWithIgnoreList = getgenv().old
+    getgenv().LastPositions = nil
+end
+
+local function UpdateIndicatorBar()
+    local localPlayer = Players.LocalPlayer
+    local camera = Workspace.CurrentCamera
+    local mousePos = UserInputService:GetMouseLocation()
+    local nearestDistance = FOV_RADIUS
+    local nearestEnemy = nil
+    local enemyDistance = 0
+    
+    for i, v in pairs(Players:GetPlayers()) do
+        if v ~= localPlayer and v.Character and v.Character:FindFirstChild("HumanoidRootPart") then
+            if CONFIG.IGNORE_TEAMMATES and v.Team and v.Team == localPlayer.Team then continue end
+            local screenPos, onScreen = camera:WorldToViewportPoint(v.Character.HumanoidRootPart.Position)
+            if onScreen then
+                local distanceToMouse = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+                if distanceToMouse < nearestDistance then
+                    nearestDistance = distanceToMouse
+                    nearestEnemy = v
+                    enemyDistance = distanceToMouse
+                end
+            end
+        end
+    end
+    
+    -- 🆕 ACTUALIZAR INDICADOR DE PING
+    local avgPing, currentPing = GetServerPing()
+    local pingColor = GetPingColor(avgPing)
+    if avgPing > 100 then
+        pingText.Text = "⚠️ LAG EXTREMO: " .. avgPing .. "ms"
+    elseif avgPing > 60 then
+        pingText.Text = "⚠️ LAG ALTO: " .. avgPing .. "ms"
+    else
+        pingText.Text = "📶 PING: " .. avgPing .. "ms"
+    end
+    pingText.TextColor3 = pingColor
+    
+    if nearestEnemy then
+        local visible = IsEnemyVisible(nearestEnemy.Character)
+        local fillPercentage = math.clamp(1 - (enemyDistance / FOV_RADIUS), 0, 1)
+        local health, maxHealth = GetEnemyHealth(nearestEnemy.Character)
+        local healthPercent = math.floor((health / maxHealth) * 100)
+        local name = nearestEnemy.DisplayName or nearestEnemy.Name
+        local healthColor = GetHealthColor(healthPercent)
+        local speed = GetEnemySpeed(nearestEnemy.Character)
+        local distance = GetEnemyDistance(nearestEnemy.Character)
+        local speedColor = GetSpeedColor(speed)
+        
+        local humanoid = nearestEnemy.Character:FindFirstChild("Humanoid")
+        local isDead = not humanoid or humanoid.Health <= 0
+        
+        infoFrame.Visible = true
+        
+        if isDead then
+            nameText.Text = "💀Dead「" .. name .. "」"
+            speedText.Text = ""
+            healthBar.Size = UDim2.new(0, 0, 1, 0)
+            healthText.Text = "💯"
+            healthText.TextColor3 = Color3.new(1, 0, 0)
+            healthBarBg.BackgroundColor3 = Color3.new(0.3, 0, 0)
+        else
+            -- 🆕 AÑADIR INDICADOR DE ESTADO DEL ENEMIGO
+            local state = GetHumanoidState(nearestEnemy.Character)
+            local stateEmoji = ""
+            if state == "jumping" then stateEmoji = "🦘"
+            elseif state == "falling" then stateEmoji = "⬇️"
+            elseif state == "moving_fast" then stateEmoji = "💨"
+            end
+            
+            nameText.Text = stateEmoji .. "Enemy「" .. name .. "」"
+            speedText.Text = "⚡ " .. speed .. "  📏 " .. distance
+            speedText.TextColor3 = speedColor
+            healthBar.Size = UDim2.new(healthPercent / 100, 0, 1, 0)
+            healthBar.BackgroundColor3 = healthColor
+            healthText.Text = healthPercent .. "%"
+            healthText.TextColor3 = healthColor
+            healthBarBg.BackgroundColor3 = Color3.new(0.15, 0.15, 0.15)
+        end
+        
+        if visible and not isDead then
+            local color = Color3.new(0, 1, 0)
+            statusBar.BackgroundColor3 = color
+            statusBar.Size = UDim2.new(fillPercentage, 0, 1, 0)
+            statusText.Text = "✓"
+            statusText.TextColor3 = color
+            barBackground.BackgroundColor3 = Color3.new(0, 0.3, 0)
+        elseif not visible and not isDead then
+            local color
+            if fillPercentage <= 0.33 then
+                local t = fillPercentage / 0.33
+                color = LerpColor(Color3.new(1, 0.15, 0.15), Color3.new(1, 0.5, 0), t)
+            elseif fillPercentage <= 0.66 then
+                local t = (fillPercentage - 0.33) / 0.33
+                color = LerpColor(Color3.new(1, 0.5, 0), Color3.new(1, 1, 0.1), t)
+            else
+                local t = (fillPercentage - 0.66) / 0.34
+                color = LerpColor(Color3.new(1, 1, 0.1), Color3.new(1, 1, 0.1), t)
+            end
+            statusBar.BackgroundColor3 = color
+            statusBar.Size = UDim2.new(fillPercentage, 0, 1, 0)
+            statusText.Text = "△"
+            statusText.TextColor3 = color
+            barBackground.BackgroundColor3 = Color3.new(0.3, 0.1, 0)
+        end
+    else
+        infoFrame.Visible = false
+        speedText.Text = ""
+        healthBar.Size = UDim2.new(0, 0, 1, 0)
+        statusText.Text = "○"
+        statusText.TextColor3 = Color3.new(1, 0.1, 0.1)
+        barBackground.BackgroundColor3 = Color3.new(0.4, 0, 0)
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    UpdateBarPosition()
+    UpdateIndicatorBar()
+end)
+
+getgenv().toggleFOVCircle = function() 
+    showFOVCircle = not showFOVCircle
+    fovCircle.Visible = showFOVCircle
+    innerFovCircle.Visible = showFOVCircle
+end
+
+getgenv().setFOVRadius = function(newRadius)
+    FOV_RADIUS = newRadius
+    fovCircle.Radius = newRadius
+    innerFovCircle.Radius = math.max(0, newRadius - 5)
+end
+
+-- 🆕 FUNCIÓN PARA VER PING ACTUAL
+getgenv().getCurrentPing = function()
+    local avgPing, currentPing = GetServerPing()
+    return avgPing, currentPing
+end
+
+-- ✅ TOGGLE SILENT AIM (con predicción extrema)
+getgenv().toggleSilentAim = function()
+    getgenv().toggled = not getgenv().toggled
+    if getgenv().toggled then
+        getgenv().old = RayCastModule.RayIgnoreNonCollideWithIgnoreList
+        RayCastModule.RayIgnoreNonCollideWithIgnoreList = function(...)
+            local args = {...}
+            local nearestDistance, nearestEnemy = FOV_RADIUS, nil
+            local camera = Workspace.CurrentCamera
+            local localPlayer = Players.LocalPlayer
+            local mousePos = UserInputService:GetMouseLocation()
+
+            for i, v in pairs(Players:GetPlayers()) do
+                if v == localPlayer then continue end
+                if not v.Character or not v.Character:FindFirstChild("HumanoidRootPart") then continue end
+                if CONFIG.IGNORE_TEAMMATES and v.Team and v.Team == localPlayer.Team then continue end
+                
+                local screenPos, onScreen = camera:WorldToViewportPoint(v.Character.HumanoidRootPart.Position)
+                if onScreen then
+                    local distanceToMouse = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+                    if distanceToMouse < nearestDistance then
+                        nearestDistance = distanceToMouse
+                        nearestEnemy = v
+                    end
+                end
+            end
+
+            local originalReturn = {getgenv().old(unpack(args))}
+            local callingScript = getfenv(2) and getfenv(2).script and tostring(getfenv(2).script) or ""
+            
+            if nearestEnemy and (callingScript == "BulletEmitter" or callingScript == "Taser" or callingScript == "ItemSystem" or callingScript == "") then
+                local targetPart = GetBestTargetPart(nearestEnemy.Character)
+                if targetPart then
+                    local enemyVelocity = GetEnemyVelocityForPrediction(nearestEnemy)
+                    local predictedPos = GetTargetPositionWithHitbox(targetPart, nearestEnemy)
+                    
+                    if predictedPos then
+                        originalReturn[1] = targetPart
+                        originalReturn[2] = predictedPos
+                        originalReturn[3] = Vector3.new(0, 1, 0)
+                        
+                        if args[1] and typeof(args[1]) == "Vector3" then
+                            args[1] = predictedPos
+                        end
+                    end
+                end
+            end
+            
+            return unpack(originalReturn)
+        end
+    else
+        RayCastModule.RayIgnoreNonCollideWithIgnoreList = getgenv().old
+    end
+end
