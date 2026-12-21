@@ -1,0 +1,714 @@
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local LocalPlayer = Players.LocalPlayer
+    if not LocalPlayer then
+        Players.PlayerAdded:Wait()
+        LocalPlayer = Players.LocalPlayer
+        if not LocalPlayer then return end
+    end
+    local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local ESP_ENABLED = true
+    local ESP_COLOR_ENEMY = Color3.fromRGB(255, 0, 0)
+    local ESP_COLOR_NEUTRAL = Color3.fromRGB(255, 255, 0)
+    local TEAM_CHECK_ENABLED = true
+    local ESP_BOX_WIDTH = 45
+    local ESP_BOX_HEIGHT = 25
+    local NAME_LABEL_HEIGHT = 12
+    local BOX_BORDER_SIZE = 1
+
+    local ESP_ScreenGui = PlayerGui:FindFirstChild("ESP_UI_Final")
+    if ESP_ScreenGui then ESP_ScreenGui:Destroy() end
+    ESP_ScreenGui = Instance.new("ScreenGui")
+    ESP_ScreenGui.Name = "ESP_UI_Final"
+    ESP_ScreenGui.ResetOnSpawn = false
+    ESP_ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    ESP_ScreenGui.Parent = PlayerGui
+
+    local ESP_Container = Instance.new("Frame")
+    ESP_Container.Name = "ESP_Container"
+    ESP_Container.BackgroundTransparency = 1
+    ESP_Container.Size = UDim2.new(1, 0, 1, 0)
+    ESP_Container.Parent = ESP_ScreenGui
+
+    local ToggleButton = Instance.new("TextButton")
+    ToggleButton.Name = "ToggleButton"
+    ToggleButton.Text = "ESP: ON"
+    ToggleButton.TextColor3 = Color3.fromRGB(0, 255, 0)
+    ToggleButton.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    ToggleButton.BorderColor3 = Color3.fromRGB(200, 200, 200)
+    ToggleButton.BorderSizePixel = 1
+    ToggleButton.Size = UDim2.new(0, 100, 0, 30)
+    ToggleButton.Position = UDim2.new(0, 10, 0, 10)
+    ToggleButton.Font = Enum.Font.SourceSans
+    ToggleButton.TextScaled = true
+    ToggleButton.Parent = ESP_ScreenGui
+
+    ToggleButton.MouseButton1Click:Connect(function()
+        ESP_ENABLED = not ESP_ENABLED
+        if ESP_ENABLED then
+            ToggleButton.Text = "ESP: ON"
+            ToggleButton.TextColor3 = Color3.fromRGB(0, 255, 0)
+        else
+            ToggleButton.Text = "ESP: OFF"
+            ToggleButton.TextColor3 = Color3.fromRGB(255, 0, 0)
+            for _, child in ipairs(ESP_Container:GetChildren()) do
+                if child:IsA("Frame") and string.find(child.Name, "_ESP") then
+                    child:Destroy()
+                end
+            end
+        end
+    end)
+
+    local function updateESP(targetPlayer)
+        if not ESP_ENABLED then return end
+        if targetPlayer == LocalPlayer then return end
+        local character = targetPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+        local espFrameName = targetPlayer.Name .. "_ESP"
+        local espFrame = ESP_Container:FindFirstChild(espFrameName)
+        if not humanoid or humanoid.Health <= 0 or not rootPart then
+            if espFrame then espFrame:Destroy() end
+            return
+        end
+        local isEnemy = true
+        if TEAM_CHECK_ENABLED then
+            local localTeam = LocalPlayer.Team
+            local targetTeam = targetPlayer.Team
+            if localTeam and targetTeam then
+                if localTeam == targetTeam then isEnemy = false end
+            elseif not localTeam and not targetTeam then
+                isEnemy = false
+            end
+        end
+        if TEAM_CHECK_ENABLED and not isEnemy then
+            if espFrame then espFrame:Destroy() end
+            return
+        end
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local screenPosition, onScreen = camera:WorldToScreenPoint(rootPart.Position)
+        if onScreen then
+            local espColor = (TEAM_CHECK_ENABLED and isEnemy) and ESP_COLOR_ENEMY or ESP_COLOR_NEUTRAL
+            if not espFrame then
+                espFrame = Instance.new("Frame")
+                espFrame.Name = espFrameName
+                espFrame.Size = UDim2.new(0, ESP_BOX_WIDTH, 0, ESP_BOX_HEIGHT)
+                espFrame.BackgroundTransparency = 1
+                espFrame.BorderSizePixel = 0
+                espFrame.ClipsDescendants = false
+                espFrame.Parent = ESP_Container
+                local box = Instance.new("Frame")
+                box.Name = "Box"
+                box.Size = UDim2.new(1, 0, 1, 0)
+                box.BackgroundTransparency = 1
+                box.BorderSizePixel = BOX_BORDER_SIZE
+                box.BorderColor3 = espColor
+                box.Parent = espFrame
+                local nameLabel = Instance.new("TextLabel")
+                nameLabel.Name = "NameLabel"
+                nameLabel.Size = UDim2.new(1, 20, 0, NAME_LABEL_HEIGHT)
+                nameLabel.Position = UDim2.new(0, -10, 0, -NAME_LABEL_HEIGHT)
+                nameLabel.BackgroundTransparency = 1
+                nameLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+                nameLabel.TextScaled = true
+                nameLabel.Text = targetPlayer.Name
+                nameLabel.Font = Enum.Font.SourceSansSemibold
+                nameLabel.TextStrokeTransparency = 0.5
+                nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+                nameLabel.Parent = espFrame
+            end
+            espFrame.Position = UDim2.new(0, screenPosition.X - ESP_BOX_WIDTH / 2, 0, screenPosition.Y - ESP_BOX_HEIGHT / 2 - NAME_LABEL_HEIGHT)
+            espFrame.Visible = true
+            local box = espFrame:FindFirstChild("Box")
+            if box then box.BorderColor3 = espColor end
+            local nameLabel = espFrame:FindFirstChild("NameLabel")
+            if nameLabel then nameLabel.Text = targetPlayer.Name end
+        else
+            if espFrame then espFrame.Visible = false end
+        end
+    end
+
+    RunService.RenderStepped:Connect(function()
+        if not ESP_ENABLED then
+            if #ESP_Container:GetChildren() > 0 then
+                for _, child in ipairs(ESP_Container:GetChildren()) do
+                    if child:IsA("Frame") and string.find(child.Name, "_ESP") then
+                        child:Destroy()
+                    end
+                end
+            end
+            return
+        end
+        for _, player in ipairs(Players:GetPlayers()) do
+            pcall(updateESP, player)
+        end
+        for _, espElement in ipairs(ESP_Container:GetChildren()) do
+            if espElement:IsA("Frame") and string.find(espElement.Name, "_ESP") then
+                local playerName = string.gsub(espElement.Name, "_ESP", "")
+                if not Players:FindFirstChild(playerName) then
+                    espElement:Destroy()
+                end
+            end
+        end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 2: NOTIFICACIÓN + AUTO FIRE
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    pcall(function()
+        require(game:GetService("ReplicatedStorage").Game.Notification).new({
+            Text = "DE TU PAPA BOB",
+            Duration = 2
+        })
+    end)
+    pcall(function()
+        for i, v in pairs(game:GetService("ReplicatedStorage").Game.ItemConfig:GetChildren()) do
+            local gun = require(v)
+            gun.FireAuto = true
+        end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 3: SALTO ESPECIAL
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    pcall(function()
+        local plr = game:GetService('Players').LocalPlayer
+        local m = plr:GetMouse()
+        m.KeyDown:connect(function(k)
+            if k == ' ' then
+                local char = game:GetService('Players').LocalPlayer.Character
+                if char then
+                    local hum = char:FindFirstChildOfClass('Humanoid')
+                    if hum then
+                        hum:ChangeState('Jumping')
+                        wait()
+                        hum:ChangeState('Seated')
+                    end
+                end
+            end
+        end)
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 4: MOVIMIENTO Q/F
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    local UserInputService = game:GetService("UserInputService")
+    local RunService = game:GetService("RunService")
+    local Players = game:GetService("Players")
+    local player = Players.LocalPlayer
+    local moverAdelante = false
+    local moverAtras = false
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == Enum.KeyCode.Q then
+            moverAdelante = true
+        elseif input.KeyCode == Enum.KeyCode.F then
+            moverAtras = true
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input, gameProcessed)
+        if input.KeyCode == Enum.KeyCode.Q then
+            moverAdelante = false
+        elseif input.KeyCode == Enum.KeyCode.F then
+            moverAtras = false
+        end
+    end)
+
+    RunService.RenderStepped:Connect(function()
+        local character = player.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        if moverAdelante then
+            hrp.CFrame = hrp.CFrame * CFrame.new(0, 0, -1.6)
+        end
+        if moverAtras then
+            hrp.CFrame = hrp.CFrame * CFrame.new(0, 0, 1.6)
+        end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 5: GUN MODS GUI (Material)
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    local success, Material = pcall(function()
+        return loadstring(game:HttpGet("https://raw.githubusercontent.com/eltiobobperuviancholito/MaterialLuaReact/refs/heads/main/V1"))()
+    end)
+    if not success or not Material then
+        warn("[GunMods] No se pudo cargar Material GUI")
+        return
+    end
+
+    local X = Material.Load({
+        Title = "GUN MODS EVILZ EL TIO BOB GAA PE CAUSA",
+        Style = 3,
+        SizeX = 600,
+        SizeY = 400,
+        Theme = "Dark",
+    })
+
+    local ItemConfig = game:GetService("ReplicatedStorage"):FindFirstChild("Game")
+    if ItemConfig then
+        ItemConfig = ItemConfig:FindFirstChild("ItemConfig")
+    end
+
+    if not ItemConfig then
+        warn("No se encontró ReplicatedStorage.Game.ItemConfig")
+        return
+    end
+
+    for _, Module in next, ItemConfig:GetChildren() do
+        if Module:IsA("ModuleScript") then
+            local name = Module.Name
+            if name:find("Plasma") or name:find("Pistol") or name:find("Rifle")
+               or name:find("Shotgun") or name:find("Sniper") or name:find("Uzi")
+               or name:find("AK") or name:find("Revolver") or name:find("Flintlock")
+               or name:find("Nerf") then
+
+                local Y = X.New({
+                    Title = name
+                })
+
+                local success2, __req = pcall(require, Module)
+                if not success2 then
+                    warn("No se pudo requerir " .. name .. ": " .. tostring(__req))
+                    continue
+                end
+
+                for k, v in next, __req do
+                    if typeof(v) == "number" then
+                        Y.Slider({
+                            Text = tostring(k),
+                            Callback = function(Value)
+                                __req[k] = Value or v
+                            end,
+                            Min = math.floor(v / 5),
+                            Max = math.floor(v * 5),
+                            Def = v
+                        })
+                    elseif typeof(v) == "boolean" then
+                        Y.Toggle({
+                            Text = tostring(k),
+                            Callback = function(Value)
+                                __req[k] = Value or v
+                            end,
+                            Enabled = v
+                        })
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 6: SILENT AIM + FOV (con protección Drawing/getgenv)
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    local HAS_DRAWING = (Drawing ~= nil and Drawing.new ~= nil)
+    local HAS_GETGENV = (getgenv ~= nil)
+    local ENV = HAS_GETGENV and getgenv() or shared
+
+    local FOV_RADIUS = 250
+    local showFOVCircle = true
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+    local Workspace = game:GetService("Workspace")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local StatsService = game:GetService("Stats")
+
+    local LATENCY = {
+        MIN = 30, MAX = 150, AVG = 55, SAMPLES = 6, PREDICTION = 1.25,
+        FLY_MODE = true, FLY_SPEED = 150, DYNAMIC_ADJUSTMENT = true,
+        EXTREME_LAG_THRESHOLD = 100, SERVER_LAG_DETECTOR = true,
+    }
+    local HITBOX = {
+        ENABLED = true, LEVEL = 15, TARGET_PART = "Head", AIM_OFFSET = 0,
+        PRECISION_MODE = "CENTER", EXPANSION_COMPENSATION = 2
+    }
+    local PRECISION = {
+        VELOCITY_SMOOTHING = 0.7, POSITION_INTERPOLATION = 0.8,
+        INERTIA_COMPENSATION = true, ACCELERATION_DETECTION = true,
+        MULTI_POINT_PREDICTION = 3, HUMANOID_TRACKING = true,
+    }
+    local CONFIG = { IGNORE_TEAMMATES = true }
+    local lastPositions = {}
+    local lastUpdateTime = {}
+    local speedHistory = {}
+    local velocityHistory = {}
+    local serverLagHistory = {}
+    local lastEnemyPosition = {}
+    local humanoidStates = {}
+
+    local function GetDeltaTime(userId)
+        local now = os.clock()
+        local lastTime = lastUpdateTime[userId] or now
+        local dt = now - lastTime
+        lastUpdateTime[userId] = now
+        return math.max(dt, 0.001)
+    end
+
+    local function GetServerPing()
+        local ping = LATENCY.AVG
+        pcall(function()
+            local stats = StatsService:GetPerformanceStats()
+            for _, stat in pairs(stats) do
+                if stat.Name == "Ping" or stat.Name == "Heartbeat" then
+                    ping = math.floor(stat.Value * 1000)
+                    break
+                end
+            end
+        end)
+        table.insert(serverLagHistory, ping)
+        if #serverLagHistory > 20 then table.remove(serverLagHistory, 1) end
+        local avgPing = 0
+        for _, v in ipairs(serverLagHistory) do avgPing = avgPing + v end
+        avgPing = avgPing / #serverLagHistory
+        return avgPing, ping
+    end
+
+    local function GetDynamicLatency()
+        local avgPing, currentPing = GetServerPing()
+        if currentPing > LATENCY.EXTREME_LAG_THRESHOLD then
+            return currentPing * 1.45
+        end
+        return avgPing
+    end
+
+    local function GetHumanoidState(character)
+        local state = "standing"
+        pcall(function()
+            local humanoid = character:FindFirstChild("Humanoid")
+            if humanoid then
+                local hrp = character:FindFirstChild("HumanoidRootPart")
+                local velocity = hrp.AssemblyLinearVelocity
+                if velocity.Y > 5 then state = "jumping"
+                elseif velocity.Y < -10 then state = "falling"
+                elseif math.abs(velocity.X) > 15 or math.abs(velocity.Z) > 15 then state = "moving_fast"
+                end
+                humanoidStates[character] = state
+            end
+        end)
+        return humanoidStates[character] or "standing"
+    end
+
+    local function GetEnemyAcceleration(userId)
+        if not velocityHistory[userId] or #velocityHistory[userId] < 3 then return Vector3.new(0, 0, 0) end
+        local recentVelocities = {}
+        local startIndex = #velocityHistory[userId] - 2
+        for i = startIndex, #velocityHistory[userId] do
+            if velocityHistory[userId][i] then table.insert(recentVelocities, velocityHistory[userId][i]) end
+        end
+        local accel1 = recentVelocities[2] - recentVelocities[1]
+        local accel2 = recentVelocities[3] - recentVelocities[2]
+        return (accel1 + accel2) / 2
+    end
+
+    local function MultiPointPrediction(basePos, velocity, acceleration, predictionTime)
+        local predictedPositions = {}
+        for i = 1, PRECISION.MULTI_POINT_PREDICTION do
+            local t = predictionTime * (i / PRECISION.MULTI_POINT_PREDICTION)
+            local pos = basePos + (velocity * t) + (acceleration * t * t * 0.5)
+            table.insert(predictedPositions, pos)
+        end
+        return predictedPositions[#predictedPositions]
+    end
+
+    local function IsLocalPlayerFlying()
+        local flying = false
+        pcall(function()
+            local localPlayer = Players.LocalPlayer
+            if not localPlayer.Character then return end
+            local hrp = localPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return end
+            local velocity = hrp.AssemblyLinearVelocity
+            if math.abs(velocity.Y) > 30 then flying = true end
+            if velocity.Magnitude > 80 then flying = true end
+        end)
+        return flying
+    end
+
+    local function GetBestTargetPart(enemyCharacter)
+        local part = nil
+        pcall(function()
+            local head = enemyCharacter:FindFirstChild("Head")
+            if head then part = head return end
+            part = enemyCharacter:FindFirstChild("HumanoidRootPart")
+        end)
+        return part
+    end
+
+    local function GetTargetPositionWithHitbox(targetPart, enemyPlayer)
+        local predictedPos = nil
+        pcall(function()
+            if not targetPart then return end
+            local basePos = targetPart.Position
+            local dynamicLatency = GetDynamicLatency()
+            local predictionTime = dynamicLatency / 1000
+            if IsLocalPlayerFlying() then
+                predictionTime = predictionTime * 1.3
+            end
+            local enemyVelocity = Vector3.new(0, 0, 0)
+            local hrp = enemyPlayer.Character and enemyPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if hrp and hrp.AssemblyLinearVelocity then
+                enemyVelocity = hrp.AssemblyLinearVelocity
+            end
+            local userId = enemyPlayer
+            local enemyAcceleration = GetEnemyAcceleration(userId)
+            if PRECISION.INERTIA_COMPENSATION then
+                local humanoidState = GetHumanoidState(enemyPlayer.Character)
+                if humanoidState == "moving_fast" then
+                    predictionTime = predictionTime * 1.2
+                elseif humanoidState == "jumping" or humanoidState == "falling" then
+                    enemyVelocity = enemyVelocity * 1.5
+                end
+            end
+            predictedPos = MultiPointPrediction(basePos, enemyVelocity, enemyAcceleration, predictionTime)
+            if HITBOX.ENABLED then
+                local hitboxCompensation = (HITBOX.LEVEL / 15) * 0.5 + HITBOX.EXPANSION_COMPENSATION
+                if HITBOX.PRECISION_MODE == "HEAD" then
+                    predictedPos = predictedPos + Vector3.new(0, hitboxCompensation + 1, 0)
+                elseif HITBOX.PRECISION_MODE == "CHEST" then
+                    predictedPos = predictedPos + Vector3.new(0, hitboxCompensation - 0.5, 0)
+                else
+                    predictedPos = predictedPos + Vector3.new(0, hitboxCompensation, 0)
+                end
+            end
+            lastEnemyPosition[enemyPlayer] = lastEnemyPosition[enemyPlayer] or basePos
+            predictedPos = lastEnemyPosition[enemyPlayer]:Lerp(predictedPos, PRECISION.POSITION_INTERPOLATION)
+            lastEnemyPosition[enemyPlayer] = predictedPos
+        end)
+        return predictedPos
+    end
+
+    -- ─── Hook Silent Aim ───
+    local RayCastModule = require(ReplicatedStorage:WaitForChild("Module"):WaitForChild("RayCast"))
+    ENV.toggled = true
+    ENV.old = ENV.old or RayCastModule.RayIgnoreNonCollideWithIgnoreList
+
+    local function SilentAimHook(...)
+        local args = {...}
+        local nearestDistance, nearestEnemy = FOV_RADIUS, nil
+        local camera = Workspace.CurrentCamera
+        local localPlayer = Players.LocalPlayer
+        local mousePos = UserInputService:GetMouseLocation()
+
+        for i, v in pairs(Players:GetPlayers()) do
+            if v == localPlayer then continue end
+            if not v.Character or not v.Character:FindFirstChild("HumanoidRootPart") then continue end
+            if CONFIG.IGNORE_TEAMMATES and v.Team and v.Team == localPlayer.Team then continue end
+            local screenPos, onScreen = camera:WorldToViewportPoint(v.Character.HumanoidRootPart.Position)
+            if onScreen then
+                local distanceToMouse = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+                if distanceToMouse < nearestDistance then
+                    nearestDistance = distanceToMouse
+                    nearestEnemy = v
+                end
+            end
+        end
+
+        local originalReturn = {ENV.old(unpack(args))}
+        local callingScript = getfenv(2) and getfenv(2).script and tostring(getfenv(2).script) or ""
+
+        if nearestEnemy and (callingScript == "BulletEmitter" or callingScript == "Taser" or callingScript == "ItemSystem" or callingScript == "") then
+            local targetPart = GetBestTargetPart(nearestEnemy.Character)
+            if targetPart then
+                local predictedPos = GetTargetPositionWithHitbox(targetPart, nearestEnemy)
+                if predictedPos then
+                    originalReturn[1] = targetPart
+                    originalReturn[2] = predictedPos
+                    originalReturn[3] = Vector3.new(0, 1, 0)
+                    if args[1] and typeof(args[1]) == "Vector3" then
+                        args[1] = predictedPos
+                    end
+                end
+            end
+        end
+
+        return unpack(originalReturn)
+    end
+
+    if ENV.toggled then
+        RayCastModule.RayIgnoreNonCollideWithIgnoreList = SilentAimHook
+    end
+
+    -- ─── Círculos FOV (solo si hay Drawing) ───
+    local fovCircle, innerFovCircle
+    if HAS_DRAWING then
+        local function createCircle(radius, color, thickness, transparency)
+            local circle = Drawing.new("Circle")
+            circle.Thickness = thickness or 2
+            circle.Color = color or Color3.fromRGB(0, 200, 255)
+            circle.Transparency = transparency or 0.3
+            circle.Filled = false
+            circle.NumSides = 64
+            circle.Radius = radius
+            circle.Visible = showFOVCircle
+            circle.Position = UserInputService:GetMouseLocation()
+            return circle
+        end
+        fovCircle = createCircle(FOV_RADIUS, Color3.fromRGB(0, 200, 255), 2, 0.3)
+        innerFovCircle = createCircle(FOV_RADIUS - 5, Color3.fromRGB(0, 150, 220), 1, 0.5)
+        RunService.RenderStepped:Connect(function()
+            if showFOVCircle and fovCircle then
+                local mousePos = UserInputService:GetMouseLocation()
+                fovCircle.Position = mousePos
+                innerFovCircle.Position = mousePos
+            end
+        end)
+    else
+        warn("[SilentAim] Drawing no disponible → círculos FOV desactivados (Silent Aim sigue activo)")
+    end
+
+    ENV.toggleFOVCircle = function()
+        showFOVCircle = not showFOVCircle
+        if fovCircle then
+            fovCircle.Visible = showFOVCircle
+            innerFovCircle.Visible = showFOVCircle
+        end
+    end
+
+    ENV.setFOVRadius = function(newRadius)
+        FOV_RADIUS = newRadius
+        if fovCircle then
+            fovCircle.Radius = newRadius
+            innerFovCircle.Radius = math.max(0, newRadius - 5)
+        end
+    end
+
+    ENV.getCurrentPing = function()
+        local avgPing, currentPing = GetServerPing()
+        return avgPing, currentPing
+    end
+
+    ENV.toggleSilentAim = function()
+        ENV.toggled = not ENV.toggled
+        if ENV.toggled then
+            RayCastModule.RayIgnoreNonCollideWithIgnoreList = SilentAimHook
+        else
+            RayCastModule.RayIgnoreNonCollideWithIgnoreList = ENV.old
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- SECCIÓN 7: AIMBOT (mantener clic derecho para apuntar)
+-- ═══════════════════════════════════════════════════════════════════════
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+
+    local localPlayer = Players.LocalPlayer
+    local camera = workspace.CurrentCamera
+
+    local MAX_TARGET_DISTANCE = 200
+    local AIM_OFFSET = Vector3.new(0, 0, 0)
+
+    local currentTarget = nil
+    local isAimingActive = false
+
+    local function getTorso(character)
+        if not character then return nil end
+        return character:FindFirstChild("UpperTorso")
+            or character:FindFirstChild("Torso")
+            or character:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function isTargetValid(targetPart)
+        if not targetPart or not targetPart.Parent then return false end
+        local character = targetPart.Parent
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return false end
+        local targetPlayer = Players:GetPlayerFromCharacter(character)
+        if targetPlayer and localPlayer.Team and targetPlayer.Team and localPlayer.Team == targetPlayer.Team then
+            return false
+        end
+        return true
+    end
+
+    local function findClosestPlayerTorso()
+        local closestTorso = nil
+        local shortestDistance = MAX_TARGET_DISTANCE
+        local localPlayerCharacter = localPlayer.Character
+        local localPlayerTeam = localPlayer.Team
+
+        if not localPlayerCharacter then return nil end
+        local localPlayerRoot = localPlayerCharacter:FindFirstChild("HumanoidRootPart")
+        if not localPlayerRoot then return nil end
+        local localPlayerPos = localPlayerRoot.Position
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player == localPlayer then continue end
+            if localPlayerTeam and player.Team and localPlayerTeam == player.Team then
+                continue
+            end
+            local character = player.Character
+            if not character then continue end
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then continue end
+            local torso = getTorso(character)
+            local rootPart = character:FindFirstChild("HumanoidRootPart")
+            if not torso or not rootPart then continue end
+            local distance = (rootPart.Position - localPlayerPos).Magnitude
+            if distance >= shortestDistance then continue end
+
+            local rayOrigin = camera.CFrame.Position
+            local rayDirection = (torso.Position - rayOrigin).Unit * distance
+            local raycastParams = RaycastParams.new()
+            raycastParams.FilterDescendantsInstances = {localPlayerCharacter, character}
+            raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+            local raycastResult = workspace:Raycast(rayOrigin, rayDirection, raycastParams)
+
+            if not raycastResult or (raycastResult and raycastResult.Instance:IsDescendantOf(character)) then
+                shortestDistance = distance
+                closestTorso = torso
+            end
+        end
+        return closestTorso
+    end
+
+    local function updateAim()
+        if not isAimingActive then
+            currentTarget = nil
+            return
+        end
+        if not currentTarget or not isTargetValid(currentTarget) then
+            currentTarget = findClosestPlayerTorso()
+        end
+        if currentTarget and isTargetValid(currentTarget) then
+            local cameraFocus = CFrame.lookAt(camera.CFrame.Position, currentTarget.Position + AIM_OFFSET)
+            camera.CFrame = cameraFocus
+        end
+    end
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessedEvent)
+        if gameProcessedEvent then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isAimingActive = true
+            currentTarget = nil
+            print("Aimbot: ACTIVADO (clic derecho presionado)")
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input, gameProcessedEvent)
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isAimingActive = false
+            currentTarget = nil
+            print("Aimbot: DESACTIVADO (clic derecho soltado)")
+        end
+    end)
+
+    RunService.RenderStepped:Connect(updateAim)
+end
